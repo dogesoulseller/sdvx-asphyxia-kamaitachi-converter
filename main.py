@@ -21,31 +21,62 @@ META = {
 
 # Configuration constants
 DATABASE_PATH = "sdvx@asphyxia.db"
+MUSIC_DB_PATH = "music_db.json"
 ASPHYXIA_PROFILE_ID = "ACA11374C2D83E9A"
 PRESERVE_FAILS = True
 OUTPUT_FILE = "output.json"
 
-# Mapping of plugin clear type to Kamaitachi clear type
-CLEAR_TYPE_MAP = {
-    1: "FAILED",
-    2: "CLEAR",
-    3: "EXCESSIVE CLEAR",
-    4: "ULTIMATE CHAIN",
-    5: "PERFECT ULTIMATE CHAIN",
-    6: "MAXXIVE CLEAR"
+# Mapping of plugin clear type to Tachi lamp.
+#
+# The plugin stores clear ids in different numberings depending on the version.
+# - version 6 (Exceed Gear): 4=UC, 5=PUC, 6=MAXXIVE
+# - version 7 (Nabla):       4=MAXXIVE, 5=UC, 6=PUC
+#
+# Nabla has them renumbered to match reality.
+CLEAR_TYPE_MAP_BY_VERSION = {
+    6: {
+        1: "FAILED",
+        2: "CLEAR",
+        3: "EXCESSIVE CLEAR",
+        4: "ULTIMATE CHAIN",
+        5: "PERFECT ULTIMATE CHAIN",
+        6: "MAXXIVE CLEAR",
+    },
+    7: {
+        1: "FAILED",
+        2: "CLEAR",
+        3: "EXCESSIVE CLEAR",
+        4: "MAXXIVE CLEAR",
+        5: "ULTIMATE CHAIN",
+        6: "PERFECT ULTIMATE CHAIN",
+    },
 }
 
-# Mapping of plugin difficulty to Kamaitachi difficulty
-DIFFICULTY_MAP = {
+# Mapping of plugin chart type to Tachi difficulty.
+BASE_DIFFICULTY_MAP = {
     0: "NOV",
     1: "ADV",
     2: "EXH",
-    3: "ANY_INF",
-    4: "MXM"
+    4: "MXM",
+    5: "ULT"
 }
+
+# Mapping of a song's inf_ver to the specific INF variant difficulty.
+INF_VER_MAP = {
+    2: "INF",
+    3: "GRV",
+    4: "HVN",
+    5: "VVD",
+    6: "XCD",
+    7: "NBL"
+}
+
+# Plugin chart type for the infinite slot.
+INFINITE_TYPE = 3
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
 
 def load_plays_database(db_path: Path) -> List[Dict]:
     """Load score database from file."""
@@ -63,6 +94,58 @@ def load_plays_database(db_path: Path) -> List[Dict]:
         raise
 
 
+def load_music_db(music_db_path: Path) -> Dict[str, int]:
+    """Build a {song id -> inf_ver} map from the SDVX music database."""
+    try:
+        with music_db_path.open("r", encoding="utf-8") as music_db_file:
+            music_db = json.load(music_db_file)
+    except FileNotFoundError:
+        logger.error(f"Music database not found at {music_db_path}."
+                     f"It is required to resolve INF difficulties.")
+        raise
+    except json.JSONDecodeError:
+        logger.error(f"Invalid JSON in music database file {music_db_path}")
+        raise
+
+    inf_ver_by_mid: Dict[str, int] = {}
+    for song in music_db.get("mdb", {}).get("music", []):
+        song_id = str(song.get("id"))
+        try:
+            inf_ver = int(song.get("info", {}).get("inf_ver", 0))
+        except (TypeError, ValueError):
+            inf_ver = 0
+        inf_ver_by_mid[song_id] = inf_ver
+
+    logger.info(f"Loaded inf_ver for {len(inf_ver_by_mid)} songs from music database")
+    return inf_ver_by_mid
+
+
+def resolve_difficulty(difficulty_type: int, song_id: str,
+                       inf_ver_by_mid: Dict[str, int]) -> Optional[str]:
+    """Resolve a plugin chart type into a Tachi difficulty string.
+
+    Returns None if the chart cannot be mapped.
+    """
+    if difficulty_type != INFINITE_TYPE:
+        difficulty = BASE_DIFFICULTY_MAP.get(difficulty_type)
+        if difficulty is None:
+            logger.warning(f"Unknown chart type {difficulty_type} for song {song_id}, skipping")
+        return difficulty
+
+    # Infinite slot, sp resolve the specific variant via the song's inf_ver.
+    inf_ver = inf_ver_by_mid.get(song_id)
+    if inf_ver is None:
+        logger.warning(f"Song {song_id} (type {difficulty_type}, infinite) not found in "
+                       "music database; cannot resolve infinite variant, skipping")
+        return None
+
+    difficulty = INF_VER_MAP.get(inf_ver)
+    if difficulty is None:
+        logger.warning(f"Song {song_id} has no resolvable infinite variant "
+                       f"(inf_ver={inf_ver}), skipping")
+    return difficulty
+
+
 def filter_user_scores(scores: List[Dict[str, Any]], profile_id: str) -> List[Dict[str, Any]]:
     """Filter scores to find the specified user's scores."""
     scores = [
@@ -74,27 +157,30 @@ def filter_user_scores(scores: List[Dict[str, Any]], profile_id: str) -> List[Di
     return scores
 
 
-def convert_play(play: Dict) -> Optional[Dict]:
-    """Convert a play from the database to Kamaitachi format."""
+def convert_play(play: Dict, inf_ver_by_mid: Dict[str, int]) -> Optional[Dict]:
+    """Convert a play from the database to Tachi batch-manual format."""
     try:
         score = int(play["score"])
         exscore = int(play["exscore"]) if play.get("exscore", 0) > 0 else None
         song_id = str(play["mid"])
         time_achieved = int(play["createdAt"]["$$date"])
 
-        # Clear type
-        clear_type = play["clear"]
-        if clear_type not in CLEAR_TYPE_MAP:
-            logger.warning(f"Unknown clear type {play['clear']} for song {song_id}")
+        # Clear type. The numbering depends on the game version.
+        version = play.get("version")
+        clear_map = CLEAR_TYPE_MAP_BY_VERSION.get(version)
+        if clear_map is None:
+            logger.warning(f"Unknown game version {version} for song {song_id}. Cannot map clear type, skipping.")
             return None
-        lamp = CLEAR_TYPE_MAP[clear_type]
+        clear_type = play["clear"]
+        if clear_type not in clear_map:
+            logger.warning(f"Unknown clear type {clear_type} (version {version}) for song {song_id}, skipping")
+            return None
+        lamp = clear_map[clear_type]
 
         # Chart difficulty
-        difficulty_type = play["type"]
-        if difficulty_type not in DIFFICULTY_MAP:
-            logger.warning(f"Unknown difficulty type {play['difficulty']} for song {song_id}")
+        difficulty = resolve_difficulty(play["type"], song_id, inf_ver_by_mid)
+        if difficulty is None:
             return None
-        difficulty = DIFFICULTY_MAP[difficulty_type]
 
         # Build output
         output = {
@@ -131,12 +217,14 @@ def save_results(results: Dict[str, Any], output_path: Path) -> None:
 def main():
     logger.info("Config:")
     logger.info(f"DATABASE_PATH: {DATABASE_PATH}")
+    logger.info(f"MUSIC_DB_PATH: {MUSIC_DB_PATH}")
     logger.info(f"OUTPUT_FILE: {OUTPUT_FILE}")
     logger.info(f"ASPHYXIA_PROFILE_ID: {ASPHYXIA_PROFILE_ID}")
     logger.info(f"PRESERVE_FAILS: {PRESERVE_FAILS}")
 
     logger.info("Starting scores conversion")
     data_points = load_plays_database(Path(DATABASE_PATH))
+    inf_ver_by_mid = load_music_db(Path(MUSIC_DB_PATH))
 
     # Filter selected user's scores
     plays_for_user = filter_user_scores(data_points, ASPHYXIA_PROFILE_ID)
@@ -144,7 +232,7 @@ def main():
     # Convert each score
     score_results = []
     for play in plays_for_user:
-        score_info = convert_play(play)
+        score_info = convert_play(play, inf_ver_by_mid)
         if score_info:
             # Filter out fails
             if PRESERVE_FAILS or score_info["lamp"] != "FAILED":
